@@ -558,10 +558,36 @@ jobs:
             echo "Pre-deploy command finished"
           fi
 
-          "${compose[@]}" up -d --no-build --no-deps --force-recreate "$app"
+          # Recreate application container to reload latest Infisical secrets
+          echo "Recreating application container with latest environment..."
+          
+          previous_container=$("${compose[@]}" ps -q "$app")
+          
+          "${compose[@]}" up -d \
+            --no-build \
+            --no-deps \
+            --force-recreate \
+            "$app"
+          
           app_container=$("${compose[@]}" ps -q "$app")
+          
           test -n "$app_container"
+          
+          # Verify container was actually recreated
+          if [ -n "$previous_container" ] && [ "$previous_container" = "$app_container" ]; then
+            echo "ERROR: Application container was not recreated"
+            false
+          fi
+          
+          # Verify correct deployment image
           test "$(docker inspect --format='{{.Config.Image}}' "$app_container")" = "$image"
+          
+          # Verify container is running
+          test "$(docker inspect --format='{{.State.Running}}' "$app_container")" = "true"
+          
+          echo "Application container recreated successfully"
+          echo "New container ID: $app_container"
+          echo "Latest environment configuration loaded through Compose"
 
           ready=0
           for i in $(seq 1 30); do
