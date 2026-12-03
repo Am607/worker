@@ -554,7 +554,7 @@ jobs:
           # container keeps serving until this succeeds.
           if [ -n "$pre_deploy" ]; then
             echo "Running pre-deploy command: $pre_deploy"
-            "${compose[@]}" run --rm --no-deps -T "$app" sh -c "$pre_deploy"
+            "${compose[@]}" run --rm --no-deps -T "$app" sh -c "$pre_deploy" </dev/null
             echo "Pre-deploy command finished"
           fi
 
