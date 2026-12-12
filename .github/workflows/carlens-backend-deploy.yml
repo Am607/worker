@@ -266,7 +266,7 @@ jobs:
           services = config["services"]
           image = os.environ["IMAGE"]
 
-          for name in ("db", "redis", "server"):
+          for name in ("db", "server"):
               if name not in services:
                   raise SystemExit(f"Missing required service: {name}")
 
@@ -442,10 +442,8 @@ jobs:
 
             echo "========== STARTING POSTGRESQL AND REDIS =========="
             STACK_ATTEMPTED=1
-            docker compose --env-file .env -f docker-compose.yml \
-              up -d --no-deps --no-build db redis
+            docker compose --env-file .env -f docker-compose.yml
             wait_healthy db
-            wait_healthy redis
 
             echo "========== RUNNING DJANGO MIGRATIONS =========="
             docker compose --env-file .env -f docker-compose.yml \
