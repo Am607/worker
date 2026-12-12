@@ -15,6 +15,16 @@ name: Carlens Django Prod Deploy
         required: true
         default: main
         type: string
+      migration_service:
+        description: "Compose service to run migrations in (empty = first service using the built image)"
+        required: false
+        default: ""
+        type: string
+      migration_command:
+        description: "Migration command (\"none\" to skip)"
+        required: false
+        default: python manage.py migrate --noinput
+        type: string
 
 permissions:
   contents: read
@@ -208,9 +218,11 @@ jobs:
         run: python3 -m pip install --disable-pip-version-check python-dotenv==1.0.1
 
       - name: Validate deployment files
+        id: compose
         shell: bash
         env:
           IMAGE: ${{ needs.build-push.outputs.image }}
+          MIGRATION_SERVICE: ${{ github.event.client_payload.migration_service || inputs.migration_service }}
         run: |
           set -euo pipefail
           umask 077
@@ -253,40 +265,36 @@ jobs:
 
           chmod 600 deployment/.env
 
+          # Native Compose validation (syntax, interpolation, references).
+          # The Compose file is the source of truth; no services are enforced.
+          COMPOSE_JSON="$RUNNER_TEMP/carlens-compose.json"
           docker compose --env-file deployment/.env \
             -f deployment/docker-compose.yml config --format json \
-            > "$RUNNER_TEMP/carlens-compose.json"
+            > "$COMPOSE_JSON"
 
-          python3 - <<'PYTHON'
-          import json
-          import os
-          from pathlib import Path
+          if ! jq -e --arg image "$IMAGE" \
+            'any(.services[]; .image == $image)' "$COMPOSE_JSON" >/dev/null; then
+            echo "::warning::No Compose service uses \${IMAGE}; the image built by this run will not be deployed"
+          fi
 
-          config = json.loads(Path(os.environ["RUNNER_TEMP"], "carlens-compose.json").read_text())
-          services = config["services"]
-          image = os.environ["IMAGE"]
-
-          for name in ("db", "server"):
-              if name not in services:
-                  raise SystemExit(f"Missing required service: {name}")
-
-              service = services[name]
-
-              if "build" in service:
-                  raise SystemExit(f"{name} must use a prebuilt image")
-
-              healthcheck = service.get("healthcheck", {})
-              if not healthcheck or healthcheck.get("disable"):
-                  raise SystemExit(f"{name} must have an enabled healthcheck")
-              if healthcheck.get("test") in (["NONE"], "NONE"):
-                  raise SystemExit(f"{name} healthcheck must not be disabled")
-
-          if services["server"].get("image") != image:
-              raise SystemExit("server must use the GHCR image built by this workflow")
-          PYTHON
+          # Resolve where migrations run: explicit service, else the first
+          # service running the image built by this workflow, else skip.
+          if [ -n "$MIGRATION_SERVICE" ]; then
+            if ! jq -e --arg svc "$MIGRATION_SERVICE" \
+              '.services | has($svc)' "$COMPOSE_JSON" >/dev/null; then
+              echo "::error::Migration service is not defined in the Compose file"
+              exit 1
+            fi
+          else
+            MIGRATION_SERVICE="$(jq -r --arg image "$IMAGE" \
+              '[.services | to_entries[] | select(.value.image == $image) | .key] | first // empty' \
+              "$COMPOSE_JSON")"
+          fi
+          echo "migration_service=$MIGRATION_SERVICE" >> "$GITHUB_OUTPUT"
 
           echo "Environment file generated successfully"
-          echo "Docker Compose services and healthchecks validated"
+          echo "Docker Compose configuration validated"
+          echo "Migration service: ${MIGRATION_SERVICE:-<none, migrations skipped>}"
 
       - name: Prepare private transfer directory
         uses: appleboy/ssh-action@v1
@@ -320,6 +328,8 @@ jobs:
           IMAGE: ${{ needs.build-push.outputs.image }}
           GHCR_USERNAME: ${{ env.GHCR_USERNAME || github.actor }}
           GHCR_PAT: ${{ env.GHCR_PAT }}
+          MIGRATION_SERVICE: ${{ steps.compose.outputs.migration_service }}
+          MIGRATION_COMMAND: ${{ github.event.client_payload.migration_command || inputs.migration_command || 'python manage.py migrate --noinput' }}
 
         with:
           host: ${{ steps.ssh.outputs.host }}
@@ -328,7 +338,7 @@ jobs:
           fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
           command_timeout: 20m
 
-          envs: IMAGE,GHCR_USERNAME,GHCR_PAT
+          envs: IMAGE,GHCR_USERNAME,GHCR_PAT,MIGRATION_SERVICE,MIGRATION_COMMAND
 
           script: |
             set -euo pipefail
@@ -342,6 +352,13 @@ jobs:
             DEPLOY_IMAGE="$IMAGE"
             # Compose must read IMAGE from the active .env, including after rollback.
             unset IMAGE
+            MIGRATION_SERVICE="${MIGRATION_SERVICE:-}"
+            MIGRATION_COMMAND="${MIGRATION_COMMAND:-}"
+            WAIT_TIMEOUT=300
+
+            compose() {
+              docker compose --env-file .env -f docker-compose.yml "$@"
+            }
 
             APP_DIR=/home/ubuntu/project/carlens
             STAGING="$APP_DIR/.incoming-${{ github.run_id }}-${{ github.run_attempt }}"
@@ -381,15 +398,14 @@ jobs:
                 echo "========== DEPLOYMENT FAILED; ROLLING BACK =========="
                 stopped=1
                 if [ "$STACK_ATTEMPTED" -eq 1 ]; then
-                  docker compose --env-file .env -f docker-compose.yml down || stopped=0
+                  compose down || stopped=0
                 fi
 
                 if [ "$HAD_PREVIOUS" -eq 1 ]; then
                   install -m 600 "$BACKUP_DIR/docker-compose.yml" docker-compose.yml
                   install -m 600 "$BACKUP_DIR/.env" .env
                   if [ "$STACK_ATTEMPTED" -eq 1 ]; then
-                    docker compose --env-file .env -f docker-compose.yml \
-                      up -d --no-build --pull never ||
+                    compose up -d --no-build --pull never ||
                       echo "::error::Previous stack could not be restarted"
                   fi
                 elif [ "$stopped" -eq 1 ]; then
@@ -412,51 +428,38 @@ jobs:
             mv -f "$STAGING/docker-compose.yml" docker-compose.yml
             mv -f "$STAGING/.env" .env
             chmod 600 docker-compose.yml .env
-            docker compose --env-file .env -f docker-compose.yml config --quiet
+            compose config --quiet
 
+            echo "========== PULLING IMAGES =========="
             printf '%s\n' "$GHCR_PAT" | docker login ghcr.io \
               -u "$GHCR_USERNAME" --password-stdin
             LOGGED_IN=1
             docker pull "$DEPLOY_IMAGE"
+            compose pull --ignore-buildable
             docker logout ghcr.io >/dev/null
             LOGGED_IN=0
 
-            wait_healthy() {
-              service="$1"
-              for i in $(seq 1 30); do
-                container="$(docker compose --env-file .env \
-                  -f docker-compose.yml ps -q "$service")"
-                status="missing"
-                if [ -n "$container" ]; then
-                  status="$(docker inspect \
-                    --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}' \
-                    "$container" 2>/dev/null || echo missing)"
-                fi
-                echo "$service health [$i/30]: $status"
-                [ "$status" = healthy ] && return 0
-                sleep 2
-              done
-              echo "::error::$service failed its healthcheck"
-              return 1
-            }
+            if [ -n "$MIGRATION_SERVICE" ] && [ -n "$MIGRATION_COMMAND" ] &&
+              [ "$MIGRATION_COMMAND" != none ]; then
+              echo "========== RUNNING MIGRATIONS ($MIGRATION_SERVICE) =========="
+              # Dependencies start as declared by depends_on in the Compose file.
+              STACK_ATTEMPTED=1
+              set -f
+              # shellcheck disable=SC2086
+              compose run --rm --pull missing "$MIGRATION_SERVICE" $MIGRATION_COMMAND
+              set +f
+            else
+              echo "========== NO MIGRATIONS CONFIGURED; SKIPPING =========="
+            fi
 
-            echo "========== STARTING POSTGRESQL AND REDIS =========="
+            echo "========== DEPLOYING STACK =========="
+            # --wait blocks until services are running, and healthy where a
+            # healthcheck is defined; it fails if any service does not get there.
             STACK_ATTEMPTED=1
-            docker compose --env-file .env -f docker-compose.yml
-            wait_healthy db
+            compose up -d --no-build --pull missing \
+              --wait --wait-timeout "$WAIT_TIMEOUT"
 
-            echo "========== RUNNING DJANGO MIGRATIONS =========="
-            docker compose --env-file .env -f docker-compose.yml \
-              run --rm --no-deps --pull never \
-              server python manage.py migrate --noinput
-
-            echo "========== DEPLOYING APPLICATION =========="
-            docker compose --env-file .env -f docker-compose.yml \
-              up -d --no-deps --no-build --pull never \
-              server
-            wait_healthy server
-
-            docker compose --env-file .env -f docker-compose.yml ps
+            compose ps
             DEPLOY_SUCCEEDED=1
             echo "========== DEPLOYMENT SUCCESSFUL: $DEPLOY_IMAGE =========="
 
