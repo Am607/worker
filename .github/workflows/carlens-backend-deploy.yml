@@ -169,6 +169,15 @@ jobs:
           : "${DROPLET_SSH_KEY:?missing DROPLET_SSH_KEY}"
           : "${GHCR_PAT:?missing GHCR_PAT}"
 
+          : "${DROPLET_APP_DIR:?missing DROPLET_APP_DIR}"
+
+          # Application directory on the droplet, from Infisical.
+          app_dir="${DROPLET_APP_DIR%/}"
+          if [[ ! "$app_dir" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::DROPLET_APP_DIR must be an absolute path"
+            exit 1
+          fi
+
           key_path="$RUNNER_TEMP/carlens_django_deploy_key"
 
           printf '%b\n' "$DROPLET_SSH_KEY" > "$key_path"
@@ -183,6 +192,8 @@ jobs:
             echo "host=$DROPLET_HOST"
             echo "username=$DROPLET_USER"
             echo "key_path=$key_path"
+            echo "app_dir=$app_dir"
+            echo "staging=$app_dir/.incoming-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Download Docker Compose artifact
@@ -310,16 +321,20 @@ jobs:
 
       - name: Prepare private transfer directory
         uses: appleboy/ssh-action@v1
+        env:
+          STAGING: ${{ steps.ssh.outputs.staging }}
         with:
           host: ${{ steps.ssh.outputs.host }}
           username: ${{ steps.ssh.outputs.username }}
           key_path: ${{ steps.ssh.outputs.key_path }}
           fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
+          envs: STAGING
           script: |
             set -eu
             umask 077
-            mkdir -p /opt/carlens/.incoming-${{ github.run_id }}-${{ github.run_attempt }}
-            chmod 700 /opt/carlens/.incoming-${{ github.run_id }}-${{ github.run_attempt }}
+            : "${STAGING:?missing STAGING}"
+            mkdir -p "$STAGING"
+            chmod 700 "$STAGING"
 
       - name: Transfer Docker Compose and environment to droplet
         uses: appleboy/scp-action@v1
@@ -329,7 +344,7 @@ jobs:
           key_path: ${{ steps.ssh.outputs.key_path }}
           fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
           source: "deployment/docker-compose.yml,deployment/.env"
-          target: /opt/carlens/.incoming-${{ github.run_id }}-${{ github.run_attempt }}
+          target: ${{ steps.ssh.outputs.staging }}
           strip_components: 1
           overwrite: true
 
@@ -342,6 +357,8 @@ jobs:
           GHCR_PAT: ${{ env.GHCR_PAT }}
           MIGRATION_SERVICE: ${{ steps.compose.outputs.migration_service }}
           MIGRATION_COMMAND: ${{ github.event.client_payload.migration_command || inputs.migration_command || 'python manage.py migrate --noinput' }}
+          APP_DIR: ${{ steps.ssh.outputs.app_dir }}
+          STAGING: ${{ steps.ssh.outputs.staging }}
 
         with:
           host: ${{ steps.ssh.outputs.host }}
@@ -350,7 +367,7 @@ jobs:
           fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
           command_timeout: 20m
 
-          envs: IMAGE,GHCR_USERNAME,GHCR_PAT,MIGRATION_SERVICE,MIGRATION_COMMAND
+          envs: IMAGE,GHCR_USERNAME,GHCR_PAT,MIGRATION_SERVICE,MIGRATION_COMMAND,APP_DIR,STAGING
 
           script: |
             set -euo pipefail
@@ -372,8 +389,8 @@ jobs:
               docker compose --env-file .env -f docker-compose.yml "$@"
             }
 
-            APP_DIR=/home/ubuntu/project/carlens
-            STAGING="$APP_DIR/.incoming-${{ github.run_id }}-${{ github.run_attempt }}"
+            : "${APP_DIR:?missing APP_DIR}"
+            : "${STAGING:?missing STAGING}"
             cd "$APP_DIR"
 
             test -s "$STAGING/docker-compose.yml"
@@ -478,14 +495,17 @@ jobs:
       - name: Remove staged files from droplet
         if: always() && steps.ssh.outcome == 'success'
         uses: appleboy/ssh-action@v1
+        env:
+          STAGING: ${{ steps.ssh.outputs.staging }}
         with:
           host: ${{ steps.ssh.outputs.host }}
           username: ${{ steps.ssh.outputs.username }}
           key_path: ${{ steps.ssh.outputs.key_path }}
           fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
+          envs: STAGING
           script: |
             set -eu
-            staging=/opt/carlens/.incoming-${{ github.run_id }}-${{ github.run_attempt }}
+            staging="${STAGING:?missing STAGING}"
             if [ -d "$staging" ]; then
               rm -f "$staging/docker-compose.yml" "$staging/.env"
               rmdir "$staging"
