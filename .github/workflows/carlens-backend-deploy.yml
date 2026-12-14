@@ -307,35 +307,6 @@ jobs:
           echo "Docker Compose configuration validated"
           echo "Migration service: ${MIGRATION_SERVICE:-<none, migrations skipped>}"
 
-      # TEMPORARY: verify the private key used by the SSH steps below.
-      - name: Debug SSH key fingerprint
-        shell: bash
-        env:
-          KEY_FILE: ${{ steps.ssh.outputs.key_path }}
-        run: |
-          set -euo pipefail
-
-          echo "SSH username: $DROPLET_USER"
-
-          ssh-keygen -y -P "" -f "$KEY_FILE" | ssh-keygen -lf -
-
-      - name: Prepare private transfer directory
-        uses: appleboy/ssh-action@v1
-        env:
-          STAGING: ${{ steps.ssh.outputs.staging }}
-        with:
-          host: ${{ steps.ssh.outputs.host }}
-          username: ${{ steps.ssh.outputs.username }}
-          key_path: ${{ steps.ssh.outputs.key_path }}
-          fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
-          envs: STAGING
-          script: |
-            set -eu
-            umask 077
-            : "${STAGING:?missing STAGING}"
-            mkdir -p "$STAGING"
-            chmod 700 "$STAGING"
-
       - name: Transfer Docker Compose and environment to droplet
         uses: appleboy/scp-action@v1
         with:
