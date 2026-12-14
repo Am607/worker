@@ -296,6 +296,18 @@ jobs:
           echo "Docker Compose configuration validated"
           echo "Migration service: ${MIGRATION_SERVICE:-<none, migrations skipped>}"
 
+      # TEMPORARY: verify the private key used by the SSH steps below.
+      - name: Debug SSH key fingerprint
+        shell: bash
+        env:
+          KEY_FILE: ${{ steps.ssh.outputs.key_path }}
+        run: |
+          set -euo pipefail
+
+          echo "SSH username: $DROPLET_USER"
+
+          ssh-keygen -y -P "" -f "$KEY_FILE" | ssh-keygen -lf -
+
       - name: Prepare private transfer directory
         uses: appleboy/ssh-action@v1
         with:
